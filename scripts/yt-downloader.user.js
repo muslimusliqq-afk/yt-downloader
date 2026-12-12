@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YT Downloader — скачать видео с YouTube
 // @namespace    https://github.com/muslimusliqq-afk/yt-downloader
-// @version      1.1.0
-// @description  Зелёная кнопка на YouTube: видео и Shorts до 4K без потерь, музыка MP3, субтитры SRT и текст TXT. Нужна программа YT Downloader для Windows.
+// @version      1.2.0
+// @description  Зелёная кнопка на YouTube: видео и Shorts до 4K без потерь, музыка MP3, текст видео TXT. Нужна программа YT Downloader для Windows.
 // @homepageURL  https://github.com/muslimusliqq-afk/yt-downloader
 // @supportURL   https://github.com/muslimusliqq-afk/yt-downloader
 // @updateURL    https://raw.githubusercontent.com/muslimusliqq-afk/yt-downloader/main/scripts/yt-downloader.user.js
@@ -236,7 +236,6 @@
           onclick: e => { e.stopPropagation(); run('video', v); },
         }))));
     items.push(item('🎵 Музыка', 'MP3 с обложкой', () => run('audio')));
-    items.push(item('💬 Субтитры', 'SRT, ' + LANGS[cfg.subLang], () => run('subs')));
     items.push(item('📄 Текст', 'TXT, ' + LANGS[cfg.subLang], () => run('subs', null, 'txt')));
     items.push(h('div', { borderTop: '1px solid rgba(255,255,255,.15)', margin: '4px 0' }));
     if (isWatch()) {
@@ -347,7 +346,7 @@
         section('Скачивание'),
         row('Качество видео (кнопка ⬇)', q),
         row('Кодек видео', codec),
-        row('Язык субтитров и текста', lang),
+        row('Язык текста', lang),
         row('Куда сохранять', mode),
         folderRow,
         section('Кнопка'),
