@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YT Downloader — скачать видео с YouTube
 // @namespace    https://github.com/muslimusliqq-afk/yt-downloader
-// @version      1.0.0
-// @description  Зелёная кнопка на YouTube: видео и Shorts до 4K без потерь, музыка MP3, субтитры SRT. Нужна программа YT Downloader для Windows.
+// @version      1.1.0
+// @description  Зелёная кнопка на YouTube: видео и Shorts до 4K без потерь, музыка MP3, субтитры SRT и текст TXT. Нужна программа YT Downloader для Windows.
 // @homepageURL  https://github.com/muslimusliqq-afk/yt-downloader
 // @supportURL   https://github.com/muslimusliqq-afk/yt-downloader
 // @updateURL    https://raw.githubusercontent.com/muslimusliqq-afk/yt-downloader/main/scripts/yt-downloader.user.js
@@ -76,21 +76,22 @@
   }
 
   // ---------- Передача команды программе на компьютере ----------
-  function launch(mode, t, q) {
+  function launch(mode, t, q, fmt) {
     const qs = new URLSearchParams({
       mode, url: t.url, name: t.name, q: q || cfg.quality, codec: cfg.codec, lang: cfg.subLang,
       dir: cfg.saveMode === 'folder' ? cfg.folder : '',
     });
+    if (fmt) qs.set('fmt', fmt);
     const a = h('a', { display: 'none' }, { href: 'vdl:' + qs.toString(), onclick: e => e.stopPropagation() });
     document.body.appendChild(a);
     a.click();
     a.remove();
   }
-  function run(mode, q) {
+  function run(mode, q, fmt) {
     closeMenu();
     if (busy) return;
     setBusy(true);
-    try { launch(mode, getTarget(), q); }
+    try { launch(mode, getTarget(), q, fmt); }
     catch (e) { toast(e.message); }
     finally {
       setBusy(false);
@@ -236,6 +237,7 @@
         }))));
     items.push(item('🎵 Музыка', 'MP3 с обложкой', () => run('audio')));
     items.push(item('💬 Субтитры', 'SRT, ' + LANGS[cfg.subLang], () => run('subs')));
+    items.push(item('📄 Текст', 'TXT, ' + LANGS[cfg.subLang], () => run('subs', null, 'txt')));
     items.push(h('div', { borderTop: '1px solid rgba(255,255,255,.15)', margin: '4px 0' }));
     if (isWatch()) {
       if (cfg.hideOnWatch) {
@@ -345,7 +347,7 @@
         section('Скачивание'),
         row('Качество видео (кнопка ⬇)', q),
         row('Кодек видео', codec),
-        row('Язык субтитров', lang),
+        row('Язык субтитров и текста', lang),
         row('Куда сохранять', mode),
         folderRow,
         section('Кнопка'),
