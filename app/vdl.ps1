@@ -383,6 +383,7 @@ $url = [string]$p['url']
 if ($q -notin 360, 480, 720, 1080, 1440, 2160) { $q = 2160 }
 $codec = [string]$p['codec']; if ($codec -ne 'h264') { $codec = 'orig' }
 $lang = [string]$p['lang']; if ($lang -notin 'orig', 'ru', 'uk', 'en') { $lang = 'orig' }
+$fmt = [string]$p['fmt']; if ($fmt -ne 'txt') { $fmt = 'srt' }
 
 # Защита: только https-ссылки разрешённых сайтов
 $u = $null
@@ -406,8 +407,10 @@ $kinds = @{
   video = @{ ext = '.mp4'; filter = 'Видео MP4 (*.mp4)|*.mp4';    title = 'Куда сохранить видео';    done = 'Видео скачано' }
   audio = @{ ext = '.mp3'; filter = 'Музыка MP3 (*.mp3)|*.mp3';   title = 'Куда сохранить музыку';   done = 'Музыка скачана' }
   subs  = @{ ext = '.srt'; filter = 'Субтитры SRT (*.srt)|*.srt'; title = 'Куда сохранить субтитры'; done = 'Субтитры скачаны' }
+  txt   = @{ ext = '.txt'; filter = 'Текст TXT (*.txt)|*.txt';    title = 'Куда сохранить текст';    done = 'Текст скачан' }
 }
 $k = $kinds[$mode]
+if ($mode -eq 'subs' -and $fmt -eq 'txt') { $k = $kinds['txt'] }
 
 # ---------- Субтитры: какие есть и какой язык взять ----------
 function Get-Subs {
@@ -437,6 +440,144 @@ function Pick($s, [string]$want) {
   if ($auto -contains "$want-orig") { return "$want-orig" }
   if ($auto -contains $want) { return $want }
   return $null
+}
+
+# ---------- Чистые субтитры: каждая фраза один раз, без «бегущей строки» ----------
+function Tidy-Text([string]$t) {
+  $lines = @($t -split "`n" | ForEach-Object { ($_ -replace '\s+', ' ').Trim() } | Where-Object { $_ })
+  return ($lines -join "`n")
+}
+
+# Исходный формат YouTube (json3): каждая фраза — отдельное событие со своим временем
+function Read-Json3([string]$path) {
+  Add-Type -AssemblyName System.Web.Extensions
+  $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+  $js.MaxJsonLength = [int]::MaxValue
+  $data = $js.DeserializeObject([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+  $list = New-Object System.Collections.Generic.List[object]
+  foreach ($ev in @($data['events'])) {
+    if ($null -eq $ev -or -not $ev.ContainsKey('segs')) { continue }
+    $sb = New-Object Text.StringBuilder
+    foreach ($sg in @($ev['segs'])) { if ($sg -and $sg.ContainsKey('utf8')) { [void]$sb.Append([string]$sg['utf8']) } }
+    $text = Tidy-Text $sb.ToString()
+    if (-not $text) { continue }
+    $st = 0.0; if ($ev.ContainsKey('tStartMs')) { $st = [double]$ev['tStartMs'] }
+    $du = 0.0; if ($ev.ContainsKey('dDurationMs')) { $du = [double]$ev['dDurationMs'] }
+    $list.Add(@{ s = $st; e = $st + $du; t = $text })
+  }
+  return ,$list
+}
+
+# Запасной вариант (VTT/SRT): убираем служебные кадры и строки, повторённые из прошлой записи
+function Parse-Ts([string]$t) {
+  $sec = 0.0
+  foreach ($x in $t.Trim().Replace(',', '.').Split(':')) { $sec = $sec * 60 + [double]::Parse($x, $inv) }
+  return $sec * 1000
+}
+function Read-TextSubs([string]$path) {
+  $raw = ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)) -replace "`r", ''
+  $list = New-Object System.Collections.Generic.List[object]
+  $prev = @()
+  foreach ($block in ($raw -split "`n\s*`n")) {
+    $lines = @($block -split "`n")
+    $ti = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+      if ($lines[$i] -match '^\s*((?:\d+:)?\d+:\d+[.,]\d+)\s*-->\s*((?:\d+:)?\d+:\d+[.,]\d+)') { $ti = $i; break }
+    }
+    if ($ti -lt 0) { continue }
+    $s = Parse-Ts $Matches[1]
+    $e = Parse-Ts $Matches[2]
+    $txt = @()
+    for ($i = $ti + 1; $i -lt $lines.Count; $i++) {
+      $l = [Net.WebUtility]::HtmlDecode(($lines[$i] -replace '<[^>]*>', '')).Trim()
+      if ($l) { $txt += $l }
+    }
+    if ($e - $s -lt 50) { continue }
+    $new = @($txt | Where-Object { $prev -notcontains $_ })
+    $prev = $txt
+    if ($new.Count -eq 0) { continue }
+    $list.Add(@{ s = $s; e = $e; t = ($new -join "`n") })
+  }
+  return ,$list
+}
+
+# Порядок, без повторов и без наложения по времени
+function Clean-Cues($cues) {
+  $sorted = @($cues | Sort-Object { $_.s })
+  $out = New-Object System.Collections.Generic.List[object]
+  foreach ($c in $sorted) {
+    if ($out.Count -gt 0) {
+      $last = $out[$out.Count - 1]
+      if ($c.s -eq $last.s) { $last.t = $last.t + "`n" + $c.t; if ($c.e -gt $last.e) { $last.e = $c.e }; continue }
+      if ($c.t -eq $last.t) { if ($c.e -gt $last.e) { $last.e = $c.e }; continue }
+    }
+    $out.Add(@{ s = $c.s; e = $c.e; t = $c.t })
+  }
+  for ($i = 0; $i -lt $out.Count; $i++) {
+    $c = $out[$i]
+    $hasNext = ($i + 1) -lt $out.Count
+    if ($hasNext -and $c.e -gt $out[$i + 1].s) { $c.e = $out[$i + 1].s }
+    if ($c.e -le $c.s) { if ($hasNext) { $c.e = $out[$i + 1].s } else { $c.e = $c.s + 2000 } }
+  }
+  return ,$out
+}
+
+function Fmt-SrtTime([double]$ms) {
+  $ms = [Math]::Max(0.0, [Math]::Round($ms))
+  $h = [Math]::Floor($ms / 3600000)
+  $m = [Math]::Floor(($ms % 3600000) / 60000)
+  $s = [Math]::Floor(($ms % 60000) / 1000)
+  $f = $ms % 1000
+  return '{0:00}:{1:00}:{2:00},{3:000}' -f $h, $m, $s, $f
+}
+function Fmt-Clock([double]$ms) {
+  $t = [Math]::Floor($ms / 1000)
+  $h = [Math]::Floor($t / 3600)
+  $m = [Math]::Floor(($t % 3600) / 60)
+  $s = $t % 60
+  if ($h -gt 0) { return '{0}:{1:00}:{2:00}' -f $h, $m, $s }
+  return '{0:00}:{1:00}' -f $m, $s
+}
+
+function Write-Srt($cues, [string]$path) {
+  $sb = New-Object Text.StringBuilder
+  $n = 0
+  foreach ($c in $cues) {
+    $n++
+    [void]$sb.Append([string]$n + "`r`n")
+    [void]$sb.Append((Fmt-SrtTime $c.s) + ' --> ' + (Fmt-SrtTime $c.e) + "`r`n")
+    [void]$sb.Append(($c.t -replace "`n", "`r`n") + "`r`n`r`n")
+  }
+  [IO.File]::WriteAllText($path, $sb.ToString(), (New-Object Text.UTF8Encoding $false))
+}
+
+# Текст для чтения: абзацы по 30–60 секунд с отметкой времени
+function Write-Txt($cues, [string]$path, [string]$header) {
+  $sb = New-Object Text.StringBuilder
+  [void]$sb.Append($header + "`r`n`r`n")
+  $para = New-Object System.Collections.Generic.List[string]
+  $pStart = 0.0
+  foreach ($c in $cues) {
+    $text = ($c.t -replace "`n", ' ').Trim()
+    if ($para.Count -eq 0) { $pStart = $c.s }
+    $para.Add($text)
+    $len = $c.e - $pStart
+    $endsSentence = $text -match '[.!?…»]$'
+    if (($len -ge 30000 -and $endsSentence) -or $len -ge 60000) {
+      [void]$sb.Append('[' + (Fmt-Clock $pStart) + '] ' + ($para -join ' ') + "`r`n`r`n")
+      $para.Clear()
+    }
+  }
+  if ($para.Count -gt 0) { [void]$sb.Append('[' + (Fmt-Clock $pStart) + '] ' + ($para -join ' ') + "`r`n") }
+  [IO.File]::WriteAllText($path, $sb.ToString(), (New-Object Text.UTF8Encoding $true))
+}
+
+function Lang-Label([string]$key, [bool]$isAuto) {
+  $names = @{ ru = 'русский'; uk = 'украинский'; en = 'английский'; de = 'немецкий'; fr = 'французский'; es = 'испанский'; it = 'итальянский'; pl = 'польский'; tr = 'турецкий'; pt = 'португальский'; ja = 'японский'; ko = 'корейский'; zh = 'китайский' }
+  $b = ($key -split '-')[0].ToLower()
+  $lbl = if ($names.ContainsKey($b)) { $names[$b] } else { $key }
+  if ($isAuto) { $lbl += ' (автоматические)' }
+  return $lbl
 }
 
 # ---------- Куда сохранить ----------
@@ -562,10 +703,25 @@ switch ($mode) {
     if ($rc -ne 0 -or -not (Test-Path -LiteralPath $file)) { FailLog "Не получилось скачать музыку (код $rc)." }
   }
   'subs' {
-    $rc = YtDlp @('--no-playlist', '--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', $key, '--convert-subs', 'srt', '-P', $script:work, '-o', 'sub', '--', $url)
-    $srt = Get-ChildItem -LiteralPath $script:work -Filter '*.srt' | Select-Object -First 1
-    if (-not $srt) { FailLog "Не получилось скачать субтитры (код $rc)." }
-    $file = $srt.FullName
+    # Берём исходный формат YouTube и сами собираем чистый SRT или TXT
+    $rc = YtDlp @('--no-playlist', '--skip-download', '--write-subs', '--write-auto-subs', '--sub-langs', $key,
+                  '--sub-format', 'json3/vtt/srt/best', '-P', $script:work, '-o', 'sub', '--', $url)
+    $subFile = Get-ChildItem -LiteralPath $script:work -File | Where-Object { $_.Extension -in '.json3', '.vtt', '.srt' } | Select-Object -First 1
+    if (-not $subFile) { FailLog "Не получилось скачать субтитры (код $rc)." }
+    $cues = $null
+    try {
+      if ($subFile.Extension -eq '.json3') { $cues = Read-Json3 $subFile.FullName } else { $cues = Read-TextSubs $subFile.FullName }
+      $cues = Clean-Cues $cues
+    } catch { Log "Разбор субтитров: $($_.Exception.Message)"; FailLog 'Не удалось обработать субтитры.' }
+    if (-not $cues -or $cues.Count -eq 0) { Fail 'Субтитры оказались пустыми.' }
+    $file = Join-Path $script:work ('result' + $k.ext)
+    if ($fmt -eq 'txt') {
+      $isAuto = -not ($s.man -contains $key)
+      $header = $name + "`r`n" + $url + "`r`n" + 'Субтитры: ' + (Lang-Label $key $isAuto)
+      Write-Txt $cues $file $header
+    } else {
+      Write-Srt $cues $file
+    }
   }
 }
 
