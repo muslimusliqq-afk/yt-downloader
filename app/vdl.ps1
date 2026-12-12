@@ -412,15 +412,15 @@ $kinds = @{
 $k = $kinds[$mode]
 if ($mode -eq 'subs' -and $fmt -eq 'txt') { $k = $kinds['txt'] }
 
-# ---------- Субтитры: какие есть и какой язык взять ----------
+# ---------- Субтитры: какие есть, какой язык взять, данные о видео ----------
 function Get-Subs {
-  $lines = & yt-dlp --encoding utf-8 --no-playlist --skip-download -O '%(language)s' -O '%(subtitles)j' -O '%(automatic_captions)j' -- $url 2>&1
+  $lines = & yt-dlp --encoding utf-8 --no-playlist --skip-download -O '%(title)s' -O '%(channel,uploader)s' -O '%(upload_date)s' -O '%(language)s' -O '%(subtitles)j' -O '%(automatic_captions)j' -- $url 2>&1
   $rc = $LASTEXITCODE
   $lines | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { Log "$_" }
   $txt = @($lines | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
-  if ($rc -ne 0 -or $txt.Count -lt 3) { return $null }
-  $s = @{ lang = $txt[-3]; man = @(); auto = @() }
-  if ($s.lang -eq 'NA') { $s.lang = '' }
+  if ($rc -ne 0 -or $txt.Count -lt 6) { return $null }
+  $s = @{ title = $txt[-6]; channel = $txt[-5]; date = $txt[-4]; lang = $txt[-3]; man = @(); auto = @() }
+  foreach ($f in 'title', 'channel', 'date', 'lang') { if ($s[$f] -eq 'NA') { $s[$f] = '' } }
   try {
     if ($txt[-2] -ne 'NA') { $s.man  = @(($txt[-2] | ConvertFrom-Json).PSObject.Properties | ForEach-Object Name | Where-Object { $_ -ne 'live_chat' }) }
     if ($txt[-1] -ne 'NA') { $s.auto = @(($txt[-1] | ConvertFrom-Json).PSObject.Properties | ForEach-Object Name) }
@@ -522,6 +522,48 @@ function Clean-Cues($cues) {
   return ,$out
 }
 
+# Склейка фраз в законченные предложения; время слов — пропорционально внутри фразы
+function Build-Sentences($cues) {
+  $out = New-Object System.Collections.Generic.List[object]
+  $words = New-Object System.Collections.Generic.List[string]
+  $st = -1.0; $en = 0.0
+  foreach ($c in $cues) {
+    $text = ($c.t -replace "`n", ' ').Trim()
+    if (-not $text) { continue }
+    $len = [double]$text.Length
+    $dur = [double]($c.e - $c.s)
+    $pos = 0
+    foreach ($w in ($text -split ' ')) {
+      if (-not $w) { $pos++; continue }
+      $ws = $c.s + $dur * $pos / $len
+      $pos += $w.Length
+      $we = $c.s + $dur * $pos / $len
+      $pos++
+      # Смена говорящего (>>) — всегда с новой строки
+      if ($w -eq '>>' -and $words.Count -gt 0) {
+        $out.Add(@{ s = $st; e = $en; t = ($words -join ' ') }); $words.Clear(); $st = -1.0
+      }
+      # Отдельное [музыка], [смех] между предложениями — своей строкой
+      if ($words.Count -eq 0 -and $w -match '^\[.+\]$') {
+        $out.Add(@{ s = $ws; e = $we; t = $w })
+        continue
+      }
+      if ($st -lt 0) { $st = $ws }
+      $words.Add($w)
+      $en = $we
+      if ($w -match '[.!?…]["»”)\]]*$' -or $words.Count -ge 40) {
+        $out.Add(@{ s = $st; e = $en; t = ($words -join ' ') }); $words.Clear(); $st = -1.0
+      }
+    }
+    # Нет знаков препинания слишком долго — переносим на границе фразы
+    if ($words.Count -gt 0 -and ($en - $st) -ge 12000) {
+      $out.Add(@{ s = $st; e = $en; t = ($words -join ' ') }); $words.Clear(); $st = -1.0
+    }
+  }
+  if ($words.Count -gt 0) { $out.Add(@{ s = $st; e = $en; t = ($words -join ' ') }) }
+  return ,$out
+}
+
 function Fmt-SrtTime([double]$ms) {
   $ms = [Math]::Max(0.0, [Math]::Round($ms))
   $h = [Math]::Floor($ms / 3600000)
@@ -530,12 +572,12 @@ function Fmt-SrtTime([double]$ms) {
   $f = $ms % 1000
   return '{0:00}:{1:00}:{2:00},{3:000}' -f $h, $m, $s, $f
 }
-function Fmt-Clock([double]$ms) {
-  $t = [Math]::Floor($ms / 1000)
+function Fmt-Clock([double]$ms, [bool]$hours) {
+  $t = [Math]::Max(0.0, [Math]::Floor($ms / 1000))
   $h = [Math]::Floor($t / 3600)
   $m = [Math]::Floor(($t % 3600) / 60)
   $s = $t % 60
-  if ($h -gt 0) { return '{0}:{1:00}:{2:00}' -f $h, $m, $s }
+  if ($hours) { return '{0}:{1:00}:{2:00}' -f $h, $m, $s }
   return '{0:00}:{1:00}' -f $m, $s
 }
 
@@ -551,24 +593,18 @@ function Write-Srt($cues, [string]$path) {
   [IO.File]::WriteAllText($path, $sb.ToString(), (New-Object Text.UTF8Encoding $false))
 }
 
-# Текст для чтения: абзацы по 30–60 секунд с отметкой времени
+# Текст: шапка, затем каждое предложение с новой строки с временем начала и конца
 function Write-Txt($cues, [string]$path, [string]$header) {
+  $lines = Build-Sentences $cues
+  $hours = $false
+  if ($lines.Count -gt 0 -and $lines[$lines.Count - 1].e -ge 3600000) { $hours = $true }
   $sb = New-Object Text.StringBuilder
   [void]$sb.Append($header + "`r`n`r`n")
-  $para = New-Object System.Collections.Generic.List[string]
-  $pStart = 0.0
-  foreach ($c in $cues) {
-    $text = ($c.t -replace "`n", ' ').Trim()
-    if ($para.Count -eq 0) { $pStart = $c.s }
-    $para.Add($text)
-    $len = $c.e - $pStart
-    $endsSentence = $text -match '[.!?…»]$'
-    if (($len -ge 30000 -and $endsSentence) -or $len -ge 60000) {
-      [void]$sb.Append('[' + (Fmt-Clock $pStart) + '] ' + ($para -join ' ') + "`r`n`r`n")
-      $para.Clear()
-    }
+  foreach ($l in $lines) {
+    $a = Fmt-Clock $l.s $hours
+    $b = Fmt-Clock ([Math]::Ceiling($l.e / 1000) * 1000) $hours
+    [void]$sb.Append('[' + $a + ' – ' + $b + '] ' + $l.t + "`r`n`r`n")
   }
-  if ($para.Count -gt 0) { [void]$sb.Append('[' + (Fmt-Clock $pStart) + '] ' + ($para -join ' ') + "`r`n") }
   [IO.File]::WriteAllText($path, $sb.ToString(), (New-Object Text.UTF8Encoding $true))
 }
 
@@ -604,7 +640,8 @@ function Get-OutPath {
 
 $key = $null
 if ($mode -eq 'subs') {
-  Notify 'Ищу субтитры…' $name ''
+  $searchMsg = if ($fmt -eq 'txt') { 'Ищу текст…' } else { 'Ищу субтитры…' }
+  Notify $searchMsg $name ''
   $s = Get-Subs
   if (-not $s) { FailLog 'Не удалось получить список субтитров.' }
   $key = Pick $s $lang
@@ -716,9 +753,15 @@ switch ($mode) {
     if (-not $cues -or $cues.Count -eq 0) { Fail 'Субтитры оказались пустыми.' }
     $file = Join-Path $script:work ('result' + $k.ext)
     if ($fmt -eq 'txt') {
+      # Шапка: настоящее название, ссылка, канал, дата публикации у автора, язык
       $isAuto = -not ($s.man -contains $key)
-      $header = $name + "`r`n" + $url + "`r`n" + 'Субтитры: ' + (Lang-Label $key $isAuto)
-      Write-Txt $cues $file $header
+      $hdr = New-Object System.Collections.Generic.List[string]
+      $hdr.Add($(if ($s.title) { $s.title } else { $name }))
+      $hdr.Add($url)
+      if ($s.channel) { $hdr.Add('Канал: ' + $s.channel) }
+      if ($s.date -match '^(\d{4})(\d{2})(\d{2})$') { $hdr.Add('Опубликовано: ' + $Matches[3] + '.' + $Matches[2] + '.' + $Matches[1]) }
+      $hdr.Add('Субтитры: ' + (Lang-Label $key $isAuto))
+      Write-Txt $cues $file ($hdr -join "`r`n")
     } else {
       Write-Srt $cues $file
     }
